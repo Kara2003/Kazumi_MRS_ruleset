@@ -22,7 +22,7 @@ jobs:
 
           grep -rhoE '"baseURL"\s*:\s*"https?://[^/"]+' /tmp/kazumi/KazumiRules-main/*.json \
             | sed -E 's#.*https?://##g; s#:[0-9]+$##g' \
-            | awk -F'.' '{if (NF<=2) print "+." $0; else if ($(NF-1) ~ /^(com|net|org|gov|edu|co|ac)$/ &&$NF ~ /^(cn|uk|jp|tw|hk|au|kr)$/) print "+." $(NF-2) "." $(NF-1) "." $NF; else print "+." $(NF-1) "." $NF}' \
+            | awk -F'.' '{if (NF<=2) print "+." $0; else if ($(NF-1) ~ /^(com|net|org|gov|edu|co|ac)$/ && $NF ~ /^(cn|uk|jp|tw|hk|au|kr)$/) print "+." $(NF-2) "." $(NF-1) "." $NF; else print "+." $(NF-1) "." $NF}' \
             | sort -u > kazumi-direct.txt
 
           if [ -f exclude.txt ] && [ -s exclude.txt ]; then
@@ -47,4 +47,8 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add kazumi-direct.txt kazumi-direct.mrs
           if ! git diff --cached --quiet; then
-            git
+            git commit -m "chore: update kazumi-direct.mrs"
+            git push
+          else
+            echo "No changes to commit."
+          fi
