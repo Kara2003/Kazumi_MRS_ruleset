@@ -1,0 +1,60 @@
+name: Build Kazumi MRS Ruleset
+
+on:
+  schedule:
+    - cron: '0 20 * * *' # 每天北京时间凌晨 4:00 自动更新
+  workflow_dispatch:      # 支持在 Actions 页面随时手动运行
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Fetch KazumiRules and extract domains
+        run: |
+          mkdir -p /tmp/kazumi
+          curl -sL https://github.com/Predidit/KazumiRules/archive/refs/heads/main.tar.gz | tar -xz -C /tmp/kazumi
+
+          # 提取所有 json 中的 baseURL，去重并转为 Mihomo domain text 格式 (+.domain.com)
+          grep -rhoE '"baseURL"\s*:\s*"https?://[^/"]+' /tmp/kazumi/KazumiRules-main/*.json \
+            | sed -E 's#.*https?://(www\.)?##g; s#:[0-9]+$##g' \
+            | sort -u \
+            | awk '{print "+." $0}' > kazumi-direct.txt
+
+          # 如果仓库根目录存在 exclude.txt，自动剔除里面的域名
+          if [ -f exclude.txt ] && [ -s exclude.txt ]; then
+            grep -vFf exclude.txt kazumi-direct.txt > kazumi-direct.tmp && mv kazumi-direct.tmp kazumi-direct.txt
+          fi
+
+          echo "提取完成，共 $(wc -l < kazumi-direct.txt) 条域名"
+
+      - name: Download Mihomo & Compile MRS
+        run: |
+          DOWNLOAD_URL=$(curl -s https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+            | grep -oE '"browser_download_url":\s*"[^"]*mihomo-linux-amd64-v[0-9.]+\.gz"' \
+            | head -n 1 | cut -d '"' -f 4)
+
+          echo "Downloading: $DOWNLOAD_URL"
+          curl -sL "$DOWNLOAD_URL" -o mihomo.gz
+          gunzip -f mihomo.gz
+          chmod +x mihomo
+
+          ./mihomo convert-ruleset domain text kazumi-direct.txt kazumi-direct.mrs
+          rm -f mihomo
+
+      - name: Commit and Push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add kazumi-direct.txt kazumi-direct.mrs
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update kazumi-direct.mrs"
+            git push
+          else
+            echo "No changes to commit."
+          fi
