@@ -1,9 +1,14 @@
-name: Build Kazumi MRS Ruleset
+name: Build Kazumi Ruleset (.mrs & .srs)
 
 on:
   schedule:
-    - cron: '0 20 * * *'
+    - cron: '0 4 * * *'
   workflow_dispatch:
+  push:
+    paths:
+      - 'include.txt'
+      - 'exclude.txt'
+      - '.github/workflows/build-mrs.yml'
 
 permissions:
   contents: write
@@ -12,43 +17,113 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch KazumiRules and extract domains
+      - name: Extract domains from KazumiRules
         run: |
-          mkdir -p /tmp/kazumi
-          curl -sL https://github.com/Predidit/KazumiRules/archive/refs/heads/main.tar.gz | tar -xz -C /tmp/kazumi
+          curl -sL https://github.com/Predidit/KazumiRules/archive/refs/heads/main.tar.gz -o kazumi.tar.gz
+          mkdir -p kazumi_src
+          tar -xzf kazumi.tar.gz -C kazumi_src --strip-components=1
 
-          grep -rhoE '"baseURL"\s*:\s*"https?://[^/"]+' /tmp/kazumi/KazumiRules-main/*.json \
-            | sed -E 's#.*https?://##g; s#:[0-9]+$##g' \
-            | awk -F'.' '{if (NF<=2) print "+." $0; else if ($(NF-1) ~ /^(com|net|org|gov|edu|co|ac)$/ && $NF ~ /^(cn|uk|jp|tw|hk|au|kr)$/) print "+." $(NF-2) "." $(NF-1) "." $NF; else print "+." $(NF-1) "." $NF}' \
-            | sort -u > kazumi-direct.txt
+          python3 - << 'EOF'
+          import glob, json, os, re
+          from urllib.parse import urlparse
 
-          if [ -f exclude.txt ] && [ -s exclude.txt ]; then
-            grep -vFf exclude.txt kazumi-direct.txt > kazumi-direct.tmp && mv kazumi-direct.tmp kazumi-direct.txt
-          fi
+          def load_list(path):
+              items = set()
+              if os.path.exists(path):
+                  with open(path, "r", encoding="utf-8") as f:
+                      for line in f:
+                          s = line.strip()
+                          if s and not s.startswith("#"):
+                              items.add(s)
+              return items
 
-          echo "提取完成，共 $(wc -l < kazumi-direct.txt) 条主域名"
+          excludes = load_list("exclude.txt")
+          includes = load_list("include.txt")
+          raw_hosts = set()
 
-      - name: Download Mihomo & Compile MRS
+          for fp in glob.glob("kazumi_src/**/*.json", recursive=True):
+              try:
+                  with open(fp, "r", encoding="utf-8") as f:
+                      data = json.load(f)
+                  entries = data if isinstance(data, list) else [data]
+                  for item in entries:
+                      if isinstance(item, dict) and item.get("baseURL"):
+                          host = urlparse(item["baseURL"].strip()).hostname
+                          if host and not re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+                              raw_hosts.add(host.lower())
+              except Exception:
+                  continue
+
+          # 常见多级公共后缀，避免错误截断为 .com.cn 等
+          multi_tlds = {"com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.jp", "co.uk", "com.hk", "com.tw"}
+          rules = set(includes)
+
+          for host in raw_hosts:
+              parts = host.split(".")
+              if len(parts) >= 3 and ".".join(parts[-2:]) in multi_tlds:
+                  root = ".".join(parts[-3:])
+              elif len(parts) >= 2:
+                  root = ".".join(parts[-2:])
+              else:
+                  root = host
+              entry = f"+.{root}"
+              if host not in excludes and entry not in excludes and root not in excludes:
+                  rules.add(entry)
+
+          sorted_rules = sorted(rules)
+
+          # 1. 输出 mihomo 文本规则源
+          with open("kazumi-direct.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(sorted_rules) + "\n")
+
+          # 2. 输出 sing-box JSON 规则源
+          domains, suffixes = [], []
+          for line in sorted_rules:
+              if line.startswith("+."):
+                  suffixes.append(line[2:])
+              elif line.startswith("."):
+                  suffixes.append(line)
+              else:
+                  domains.append(line)
+
+          sb_rule = {}
+          if domains:
+              sb_rule["domain"] = sorted(set(domains))
+          if suffixes:
+              sb_rule["domain_suffix"] = sorted(set(suffixes))
+
+          with open("kazumi-direct.json", "w", encoding="utf-8") as f:
+              json.dump({"version": 2, "rules": [sb_rule] if sb_rule else []}, f, ensure_ascii=False, indent=2)
+          EOF
+
+      - name: Compile .mrs and .srs rulesets
         run: |
-          DOWNLOAD_URL=$(curl -s https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -r '.assets[].browser_download_url | select(test("mihomo-linux-amd64-v[0-9.]+\\.gz$"))' | head -n 1)
-          echo "Downloading: $DOWNLOAD_URL"
-          curl -sL "$DOWNLOAD_URL" -o mihomo.gz
+          # 下载并编译 mihomo .mrs
+          MIHOMO_URL=$(curl -sL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -r '.assets[] | select(.name | test("mihomo-linux-amd64-(compatible|v1).*\\.gz$")) | .browser_download_url' | head -n 1)
+          curl -sL "$MIHOMO_URL" -o mihomo.gz
           gunzip -f mihomo.gz
           chmod +x mihomo
           ./mihomo convert-ruleset domain text kazumi-direct.txt kazumi-direct.mrs
-          rm -f mihomo
 
-      - name: Commit and Push
+          # 下载并编译 sing-box .srs
+          SINGBOX_URL=$(curl -sL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.assets[] | select(.name | test("sing-box-.*-linux-amd64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
+          curl -sL "$SINGBOX_URL" -o sing-box.tar.gz
+          tar -xzf sing-box.tar.gz --strip-components=1
+          chmod +x sing-box
+          ./sing-box rule-set compile --output kazumi-direct.srs kazumi-direct.json
+
+          # 清理中间文件与二进制
+          rm -rf kazumi.tar.gz kazumi_src mihomo sing-box sing-box.tar.gz kazumi-direct.txt kazumi-direct.json
+
+      - name: Commit and push updated rulesets
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add kazumi-direct.txt kazumi-direct.mrs
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update kazumi-direct.mrs"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kazumi-direct.mrs kazumi-direct.srs
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update kazumi-direct.mrs and kazumi-direct.srs"
             git push
-          else
-            echo "No changes to commit."
           fi
